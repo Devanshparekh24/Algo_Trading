@@ -93,6 +93,28 @@ export const requestAiPricesRefresh = (
   }
 };
 
+export interface AiSignalsUpdatePayload {
+  segment?: 'EQUITY' | 'FNO';
+  signals: any[];
+  scannedAt?: string | null;
+  count?: number;
+}
+
+/**
+ * Subscribe / request live AI Signal Flow updates over WebSocket
+ */
+export const requestAiSignals = (
+  segment: 'EQUITY' | 'FNO' = 'FNO',
+  refresh = false
+): boolean => {
+  const s = getSocket();
+  if (s.connected) {
+    s.emit('request_ai_signals', { segment, refresh });
+    return true;
+  }
+  return false;
+};
+
 /**
  * Request immediate live price refresh for F&O Movers
  */

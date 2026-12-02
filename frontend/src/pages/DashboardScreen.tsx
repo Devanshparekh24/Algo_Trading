@@ -76,10 +76,10 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ onNavigateToPo
     }
   }, []);
 
-  // Fetch Analysis Logs from PostgreSQL (Market Evaluations)
+  // Fetch Analysis Logs from PostgreSQL (F&O Market Evaluations)
   const loadAnalysisLogs = useCallback(async () => {
     try {
-      const logs = await fetchAiAnalysisLogs(50);
+      const logs = await fetchAiAnalysisLogs(50, 'FNO');
       setAnalysisLogs(logs || []);
     } catch (err) {
       console.warn('Dashboard: Failed to load AiAnalysisLogs:', err);
@@ -813,7 +813,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ onNavigateToPo
                             className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${
                               trade.status === 'OPEN'
                                 ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300'
-                                : trade.exitReason === 'TARGET'
+                                : trade.exitReason === 'TARGET' || trade.exitReason === 'TRAILING_PROFIT'
                                 ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
                                 : trade.exitReason === 'STOP_LOSS'
                                 ? 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300'
@@ -825,11 +825,13 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ onNavigateToPo
                             {trade.status === 'OPEN'
                               ? 'Active'
                               : trade.exitReason === 'TARGET'
-                              ? 'Target (+50%)'
+                              ? 'Target Hit'
+                              : trade.exitReason === 'TRAILING_PROFIT'
+                              ? 'Trailing Profit'
                               : trade.exitReason === 'STOP_LOSS'
-                              ? 'Stop-Loss (-22%)'
+                              ? 'Stop-Loss'
                               : trade.exitReason === 'THETA_TIMEOUT'
-                              ? 'Theta Timeout (45m)'
+                              ? 'Theta Timeout'
                               : trade.exitReason || 'Exited'}
                           </span>
                         </div>

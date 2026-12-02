@@ -315,7 +315,7 @@ export const AiOrderBookTab: React.FC<AiOrderBookTabProps> = ({
 
   // Market Analysis Logs Filters (BUY / SELL / HOLD, Segment, Search)
   const [analysisActionFilter, setAnalysisActionFilter] = useState<'ALL' | 'BUY' | 'SELL' | 'HOLD'>('ALL');
-  const [analysisSegmentFilter, setAnalysisSegmentFilter] = useState<'ALL' | 'FNO' | 'EQUITY'>('ALL');
+  const [analysisSegmentFilter, setAnalysisSegmentFilter] = useState<'ALL' | 'FNO' | 'EQUITY'>('FNO');
   const [analysisSearchTerm, setAnalysisSearchTerm] = useState('');
 
   // Live WebSocket prices
@@ -1688,7 +1688,7 @@ export const AiOrderBookTab: React.FC<AiOrderBookTabProps> = ({
                               className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${
                                 order.status === 'OPEN'
                                   ? 'bg-emerald-100 text-emerald-800 border border-emerald-200 dark:bg-emerald-950 dark:text-emerald-400 dark:border-emerald-800 animate-pulse'
-                                  : order.exitReason === 'TARGET'
+                                  : order.exitReason === 'TARGET' || order.exitReason === 'TRAILING_PROFIT'
                                   ? 'bg-emerald-100 text-emerald-700 border border-emerald-200 dark:bg-emerald-500/20 dark:text-emerald-300 dark:border-emerald-500/30'
                                   : order.exitReason === 'STOP_LOSS'
                                   ? 'bg-rose-100 text-rose-700 border border-rose-200 dark:bg-rose-500/20 dark:text-rose-300 dark:border-rose-500/30'
@@ -1701,6 +1701,8 @@ export const AiOrderBookTab: React.FC<AiOrderBookTabProps> = ({
                                 ? 'Active / Open'
                                 : order.exitReason === 'TARGET'
                                 ? 'Target Hit'
+                                : order.exitReason === 'TRAILING_PROFIT'
+                                ? 'Trailing Profit'
                                 : order.exitReason === 'STOP_LOSS'
                                 ? 'Stop-Loss'
                                 : order.exitReason === 'THETA_TIMEOUT'

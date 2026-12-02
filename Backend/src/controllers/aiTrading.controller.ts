@@ -44,7 +44,7 @@ import { runStrategyBacktest } from "../services/ai/backtest.service.js";
 export async function getAiSignalsController(req: Request, res: Response): Promise<void> {
   try {
     const forceRefresh = req.query.refresh === "true";
-    const segment = (req.query.segment === "FNO" ? "FNO" : "EQUITY") as MarketSegment;
+    const segment: MarketSegment = "FNO";
     let data = getActiveSignals(segment);
 
     if (forceRefresh || data.signals.length === 0) {
@@ -342,10 +342,8 @@ export function resetKillSwitchController(_req: Request, res: Response): void {
  */
 export async function getUniverseController(req: Request, res: Response): Promise<void> {
   try {
-    const segment =
-      req.query.segment === "FNO" || req.query.segment === "EQUITY"
-        ? (req.query.segment as MarketSegment)
-        : undefined;
+    const segment: MarketSegment =
+      req.query.segment === "EQUITY" ? "EQUITY" : "FNO";
 
     const universe = await getUniverseScrips(segment);
     res.json({
@@ -354,7 +352,7 @@ export async function getUniverseController(req: Request, res: Response): Promis
       data: {
         universe,
         total: universe.length,
-        segment: segment || "ALL",
+        segment,
       },
     });
   } catch (error: any) {

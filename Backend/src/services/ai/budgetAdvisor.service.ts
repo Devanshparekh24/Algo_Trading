@@ -57,19 +57,12 @@ export async function analyzeBudgetAndSuggestTrades(
     minConfidence = 55;
   }
 
-  let activeEquitySignals = getActiveSignals("EQUITY").signals;
+  const activeEquitySignals: TradeSignal[] = [];
   let activeFnoSignals = getActiveSignals("FNO").signals;
 
-  // 1. Ensure market universe is freshly scanned (for standard universe segments)
-  if (segment === "ALL" || segment === "EQUITY") {
-    if (activeEquitySignals.length === 0) {
-      activeEquitySignals = await scanMarketUniverse("EQUITY");
-    }
-  }
-  if (segment === "ALL" || segment === "FNO") {
-    if (activeFnoSignals.length === 0) {
-      activeFnoSignals = await scanMarketUniverse("FNO");
-    }
+  // 1. Ensure F&O market universe is freshly scanned (F&O only)
+  if (activeFnoSignals.length === 0) {
+    activeFnoSignals = await scanMarketUniverse("FNO");
   }
 
   // 2. Fetch live Top Volatile F&O Movers (Calls & Puts)
@@ -271,12 +264,11 @@ export async function analyzeBudgetAndSuggestTrades(
     pool = [...activeEquitySignals];
   }
 
-  // If pool is still empty, trigger dynamic scans (for standard equity/fno universe)
+  // If pool is still empty, trigger dynamic FNO scan
   if (pool.length === 0) {
     if (segment !== "VOLATILE_CALLS" && segment !== "VOLATILE_PUTS" && segment !== "VOLATILE_OPTIONS" && segment !== "GREEK_SNIPER") {
-      const eq = await scanMarketUniverse("EQUITY");
       const fno = await scanMarketUniverse("FNO");
-      pool = segment === "ALL" ? [...eq, ...fno] : segment === "FNO" ? [...fno] : [...eq];
+      pool = [...fno];
     }
   }
 

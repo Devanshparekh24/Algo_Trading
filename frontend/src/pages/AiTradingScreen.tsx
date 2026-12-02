@@ -12,6 +12,7 @@ import {
   Activity,
   Sliders,
   BarChart2,
+  RefreshCw,
 } from 'lucide-react';
 import {
   fetchAiSignals,
@@ -48,7 +49,13 @@ import {
 } from '../services/aiTradingService';
 import { useFnoMovers, useMarketStatus } from '../hooks/useMarket';
 import { getRMSLimit } from '../services/authService';
-import { getSocket, requestAiPricesRefresh, type RealtimeTickData } from '../services/socketService';
+import {
+  getSocket,
+  requestAiPricesRefresh,
+  requestAiSignals,
+  type RealtimeTickData,
+  type AiSignalsUpdatePayload,
+} from '../services/socketService';
 import { AiTradingHeader } from '../components/aiTrading/AiTradingHeader';
 import { AiTradingNavTabs, type AiTradingTab } from '../components/aiTrading/AiTradingNavTabs';
 import { AiSignalsTab } from '../components/aiTrading/AiSignalsTab';
@@ -71,8 +78,8 @@ export const AiTradingScreen: React.FC = () => {
   const [activeTab, setActiveTab] = useState<AiTradingTab>('signals');
   const [filterAction, setFilterAction] = useState<'ALL' | 'BUY' | 'SELL'>('ALL');
 
-  // Segment State: EQUITY (Cash) vs FNO (Futures & Options)
-  const [selectedSegment, setSelectedSegment] = useState<MarketSegment>('EQUITY');
+  // Segment State: F&O (Futures & Options)
+  const [selectedSegment, setSelectedSegment] = useState<MarketSegment>('FNO');
 
   // Realtime WebSocket Live Prices & Ticks
   const [livePrices, setLivePrices] = useState<Record<string, RealtimeTickData>>({});
@@ -111,7 +118,7 @@ export const AiTradingScreen: React.FC = () => {
   // Budget Advisor State
   const [budgetInput, setBudgetInput] = useState<string>('10000');
   const [budgetRiskProfile, setBudgetRiskProfile] = useState<RiskProfile>('MODERATE');
-  const [budgetSegment, setBudgetSegment] = useState<BudgetSegment>('ALL');
+  const [budgetSegment, setBudgetSegment] = useState<BudgetSegment>('FNO');
   const [budgetMaxTrades, setBudgetMaxTrades] = useState<number>(3);
   const [budgetAnalysis, setBudgetAnalysis] = useState<BudgetAnalysisResult | null>(null);
   const [isAnalyzingBudget, setIsAnalyzingBudget] = useState<boolean>(false);
@@ -201,13 +208,35 @@ export const AiTradingScreen: React.FC = () => {
   // Active Sniper Taken Positions State
   const [activePositions, setActivePositions] = useState<ActiveAiPosition[]>([]);
 
-  // WebSocket Live Connection
+  // WebSocket Live Connection & AI Signal Flow Stream Telemetry
   const [isLiveConnected, setIsLiveConnected] = useState(false);
+  const [signalStreamCount, setSignalStreamCount] = useState<number>(0);
+  const [lastSignalSyncAt, setLastSignalSyncAt] = useState<string | null>(null);
+  const selectedSegmentRef = useRef<MarketSegment>(selectedSegment);
+  const scanTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Load Signals & Config
+  useEffect(() => {
+    selectedSegmentRef.current = selectedSegment;
+  }, [selectedSegment]);
+
+  // Load Signals & Config (uses WebSocket stream when connected, with REST fallback)
   const loadSignals = useCallback(async (refresh = false, segment = selectedSegment) => {
+    selectedSegmentRef.current = segment;
     setIsScanning(true);
     setScanError(null);
+
+    if (scanTimeoutRef.current) {
+      clearTimeout(scanTimeoutRef.current);
+      scanTimeoutRef.current = null;
+    }
+
+    if (requestAiSignals(segment, refresh)) {
+      scanTimeoutRef.current = setTimeout(() => {
+        setIsScanning(false);
+      }, 20000);
+      return;
+    }
+
     try {
       const data = await fetchAiSignals(refresh, segment);
       setSignals(data.signals || []);
@@ -530,6 +559,7 @@ export const AiTradingScreen: React.FC = () => {
     const handleConnect = () => {
       setIsLiveConnected(true);
       requestAiPricesRefresh();
+      requestAiSignals(selectedSegmentRef.current, false);
     };
     const handleDisconnect = () => setIsLiveConnected(false);
 
@@ -606,11 +636,41 @@ export const AiTradingScreen: React.FC = () => {
       });
     };
 
-    const handleAiSignalsUpdate = (payload: any) => {
-      if (payload?.signals) {
+    const applySignalStreamUpdate = (payload: AiSignalsUpdatePayload, fallbackSegment: MarketSegment) => {
+      const incomingSegment: MarketSegment = payload?.segment === 'FNO' ? 'FNO' : fallbackSegment;
+      if (incomingSegment !== selectedSegmentRef.current) return;
+
+      if (Array.isArray(payload?.signals)) {
         setSignals(payload.signals);
         if (payload.scannedAt) setLastScanTime(payload.scannedAt);
+        setLastSignalSyncAt(new Date().toLocaleTimeString('en-IN', { hour12: false }));
+        setSignalStreamCount((n) => n + 1);
+        setScanError(null);
       }
+
+      if (scanTimeoutRef.current) {
+        clearTimeout(scanTimeoutRef.current);
+        scanTimeoutRef.current = null;
+      }
+      setIsScanning(false);
+    };
+
+    const handleAiSignalsUpdate = (payload: AiSignalsUpdatePayload) => {
+      applySignalStreamUpdate(payload, 'EQUITY');
+    };
+
+    const handleAiFnoSignalsUpdate = (payload: AiSignalsUpdatePayload) => {
+      applySignalStreamUpdate(payload, 'FNO');
+    };
+
+    const handleAiSignalsError = (payload: { segment?: MarketSegment; message?: string }) => {
+      if (payload?.segment && payload.segment !== selectedSegmentRef.current) return;
+      if (scanTimeoutRef.current) {
+        clearTimeout(scanTimeoutRef.current);
+        scanTimeoutRef.current = null;
+      }
+      setIsScanning(false);
+      if (payload?.message) setScanError(payload.message);
     };
 
     const handleAiAutoTradeExecuted = (payload: any) => {
@@ -712,6 +772,8 @@ export const AiTradingScreen: React.FC = () => {
     socket.on('connect', handleConnect);
     socket.on('disconnect', handleDisconnect);
     socket.on('ai_signals_update', handleAiSignalsUpdate);
+    socket.on('ai_fno_signals_update', handleAiFnoSignalsUpdate);
+    socket.on('ai_signals_error', handleAiSignalsError);
     socket.on('ai_positions_update', handlePositionsUpdate);
     socket.on('ai_position_opened', loadActivePositions);
     socket.on('ai_auto_trade_executed', handleAiAutoTradeExecuted);
@@ -730,12 +792,19 @@ export const AiTradingScreen: React.FC = () => {
     setIsLiveConnected(socket.connected);
     if (socket.connected) {
       requestAiPricesRefresh();
+      requestAiSignals(selectedSegmentRef.current, false);
     }
 
     return () => {
+      if (scanTimeoutRef.current) {
+        clearTimeout(scanTimeoutRef.current);
+        scanTimeoutRef.current = null;
+      }
       socket.off('connect', handleConnect);
       socket.off('disconnect', handleDisconnect);
       socket.off('ai_signals_update', handleAiSignalsUpdate);
+      socket.off('ai_fno_signals_update', handleAiFnoSignalsUpdate);
+      socket.off('ai_signals_error', handleAiSignalsError);
       socket.off('ai_positions_update', handlePositionsUpdate);
       socket.off('ai_position_opened', loadActivePositions);
       socket.off('ai_auto_trade_executed', handleAiAutoTradeExecuted);
@@ -1250,26 +1319,59 @@ export const AiTradingScreen: React.FC = () => {
 
       {/* 4-Card Quick KPI Telemetry Row */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-        {/* KPI 1: AI Signal Flow */}
+        {/* KPI 1: AI Signal Flow (WebSocket Connected) */}
         <div className="p-4 rounded-2xl bg-white dark:bg-gray-900/90 border border-gray-200 dark:border-gray-800/80 shadow-xs dark:shadow-lg space-y-2 hover:border-gray-300 dark:hover:border-gray-700 transition-all">
           <div className="flex items-center justify-between text-xs text-gray-500 dark:text-gray-400">
-            <span className="font-semibold uppercase tracking-wider text-[11px]">AI Signal Flow</span>
-            <div className="p-1.5 rounded-lg bg-blue-50 dark:bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-200 dark:border-blue-500/20">
-              <Activity className="w-3.5 h-3.5" />
+            <div className="flex items-center space-x-2">
+              <span className="font-semibold uppercase tracking-wider text-[11px]">AI Signal Flow</span>
+              <span
+                className={`inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                  isLiveConnected
+                    ? 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-500/30'
+                    : 'bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-200 dark:border-amber-500/30'
+                }`}
+                title={isLiveConnected ? 'Connected to real-time WebSocket signal stream' : 'WebSocket disconnected (REST fallback)'}
+              >
+                <span className={`w-1.5 h-1.5 rounded-full ${isLiveConnected ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'}`} />
+                <span>{isLiveConnected ? 'WS LIVE' : 'OFFLINE'}</span>
+              </span>
+            </div>
+            <div className="flex items-center space-x-1.5">
+              <button
+                type="button"
+                onClick={() => loadSignals(true)}
+                disabled={isScanning}
+                title="Refresh AI Signal Flow via WebSocket"
+                className="p-1.5 rounded-lg bg-blue-50 dark:bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-200 dark:border-blue-500/20 hover:bg-blue-100 dark:hover:bg-blue-500/20 transition-colors disabled:opacity-50"
+              >
+                {isScanning ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Activity className="w-3.5 h-3.5" />}
+              </button>
             </div>
           </div>
-          <div className="flex items-baseline space-x-2">
-            <span className="text-xl sm:text-2xl font-black text-gray-900 dark:text-white font-mono">
-              {signals.length}
+          <div className="flex items-baseline justify-between gap-2">
+            <div className="flex items-baseline space-x-2">
+              <span className="text-xl sm:text-2xl font-black text-gray-900 dark:text-white font-mono">
+                {signals.length}
+              </span>
+              <span className="text-xs text-gray-500 dark:text-gray-400">Signals Detected</span>
+            </div>
+            <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 border border-gray-200 dark:border-gray-700">
+              {selectedSegment}
             </span>
-            <span className="text-xs text-gray-500 dark:text-gray-400">Signals Detected</span>
           </div>
-          <div className="flex items-center space-x-2 text-xs font-mono font-bold pt-0.5">
-            <span className="text-emerald-600 dark:text-emerald-400">{buyCount} Longs</span>
-            <span className="text-gray-300 dark:text-gray-600">•</span>
-            <span className="text-rose-600 dark:text-rose-400">{sellCount} Shorts</span>
-            <span className="text-gray-300 dark:text-gray-600">•</span>
-            <span className="text-amber-600 dark:text-amber-400">{holdCount} Neutral</span>
+          <div className="flex items-center justify-between gap-2 pt-0.5 flex-wrap">
+            <div className="flex items-center space-x-2 text-xs font-mono font-bold">
+              <span className="text-emerald-600 dark:text-emerald-400">{buyCount} Longs</span>
+              <span className="text-gray-300 dark:text-gray-600">•</span>
+              <span className="text-rose-600 dark:text-rose-400">{sellCount} Shorts</span>
+              <span className="text-gray-300 dark:text-gray-600">•</span>
+              <span className="text-amber-600 dark:text-amber-400">{holdCount} Neutral</span>
+            </div>
+            {lastSignalSyncAt && (
+              <span className="text-[10px] font-mono text-gray-400 dark:text-gray-500" title={`${signalStreamCount} WebSocket signal updates received`}>
+                {lastSignalSyncAt} ({signalStreamCount})
+              </span>
+            )}
           </div>
         </div>
 

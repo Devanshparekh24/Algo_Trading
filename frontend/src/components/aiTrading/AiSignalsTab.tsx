@@ -1,6 +1,5 @@
 import React from 'react';
 import {
-  Layers,
   Flame,
   Target,
   Sparkles,
@@ -115,41 +114,23 @@ export const AiSignalsTab: React.FC<AiSignalsTabProps> = ({
         </button>
       </div>
 
-      {/* Segment Selector: EQUITY vs F&O */}
+      {/* Active Segment Banner: F&O Only */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-2xl bg-white dark:bg-gray-900/90 border border-gray-200 dark:border-gray-800 shadow-xs transition-colors">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase mr-1">Trading Segment:</span>
           <button
             type="button"
-            onClick={() => onSelectSegment('EQUITY')}
-            className={`flex items-center space-x-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-all border ${
-              selectedSegment === 'EQUITY'
-                ? 'bg-blue-600 text-white border-blue-500 shadow-sm shadow-blue-500/20'
-                : 'bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-400 border-gray-200 dark:border-gray-700 hover:text-gray-900 dark:hover:text-white'
-            }`}
-          >
-            <Layers className="w-4 h-4" />
-            <span>Equity Cash Stocks</span>
-          </button>
-          <button
-            type="button"
             onClick={() => onSelectSegment('FNO')}
-            className={`flex items-center space-x-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-all border ${
-              selectedSegment === 'FNO'
-                ? 'bg-gradient-to-r from-purple-600 to-rose-600 text-white border-rose-500 shadow-sm shadow-rose-500/20'
-                : 'bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-400 border-gray-200 dark:border-gray-700 hover:text-gray-900 dark:hover:text-white'
-            }`}
+            className="flex items-center space-x-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-all border bg-gradient-to-r from-purple-600 to-rose-600 text-white border-rose-500 shadow-sm shadow-rose-500/20"
           >
-            <Flame className="w-4 h-4 text-amber-500 dark:text-amber-400 animate-pulse" />
+            <Flame className="w-4 h-4 text-amber-300 animate-pulse" />
             <span>Futures & Options (F&O)</span>
           </button>
         </div>
 
-        {selectedSegment === 'FNO' && (
-          <span className="text-[11px] text-purple-700 dark:text-purple-300 bg-purple-50 dark:bg-purple-950/60 border border-purple-200 dark:border-purple-500/30 px-3 py-1 rounded-xl">
-            Real-time NFO Options & Futures with dynamic lot sizes & OI tracking
-          </span>
-        )}
+        <span className="text-[11px] text-purple-700 dark:text-purple-300 bg-purple-50 dark:bg-purple-950/60 border border-purple-200 dark:border-purple-500/30 px-3 py-1 rounded-xl">
+          Real-time NFO Options & Futures with dynamic lot sizes & OI tracking
+        </span>
       </div>
 
       {/* F&O Option Strike Quick Selector & Custom Builder (When F&O is active) */}

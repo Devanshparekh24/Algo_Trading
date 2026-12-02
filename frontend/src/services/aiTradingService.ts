@@ -259,7 +259,7 @@ export interface ActiveAiPosition {
   status: 'OPEN' | 'EXITED';
   pnl: number;
   pnlPercent: number;
-  exitReason?: 'TARGET' | 'STOP_LOSS' | 'THETA_TIMEOUT' | 'MANUAL';
+  exitReason?: 'TARGET' | 'TRAILING_PROFIT' | 'STOP_LOSS' | 'THETA_TIMEOUT' | 'MANUAL';
   greeks?: OptionGreeks;
   exitRetryCount?: number;
   lastExitAttempt?: number;
@@ -490,7 +490,7 @@ export interface SignalsResponse {
 /**
  * Fetch AI Signals (supports optional forced re-scan and segment: EQUITY vs FNO)
  */
-export async function fetchAiSignals(refresh = false, segment: MarketSegment = 'EQUITY'): Promise<SignalsResponse> {
+export async function fetchAiSignals(refresh = false, segment: MarketSegment = 'FNO'): Promise<SignalsResponse> {
   const url = `${API_BASE}/signals?segment=${segment}${refresh ? '&refresh=true' : ''}`;
   const res = await fetch(url);
   const json = await res.json();

@@ -152,7 +152,7 @@ export interface ActiveAiPosition {
   status: "OPEN" | "EXITED";
   pnl: number;
   pnlPercent: number;
-  exitReason?: "TARGET" | "STOP_LOSS" | "THETA_TIMEOUT" | "MANUAL" | undefined;
+  exitReason?: "TARGET" | "TRAILING_PROFIT" | "STOP_LOSS" | "THETA_TIMEOUT" | "MANUAL" | undefined;
   greeks?: OptionGreeks | undefined;
   exitRetryCount?: number | undefined;
   lastExitAttempt?: number | undefined;

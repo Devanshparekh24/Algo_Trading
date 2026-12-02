@@ -32,13 +32,13 @@ let autoPilotConfig: AutoPilotConfig = {
   enabled: false,
   mode: "PAPER",
   strategy: "GREEK_SNIPER",
-  riskTolerance: "AGGRESSIVE", // Default to AGGRESSIVE so AI actively takes trades per user risk appetite
-  enforceGoldenHours: false, // Don't block trades during lunch when user wants to trade
-  profitTargetPct: 25,
+  riskTolerance: "BALANCED", // Enforce quality gates in both PAPER and LIVE modes
+  enforceGoldenHours: true, // Pause triggers during toxic opening whipsaw & lunch chop windows
+  profitTargetPct: 22,
   stopLossPct: 12,
   thetaTimeoutMinutes: 25,
   defaultQuantity: 1,
-  maxBudgetPerTrade: 15000, // ₹15,000 Slab: Strictly prevents deep ITM & high-turnover tax traps
+  maxBudgetPerTrade: 15000, // ₹15,000 Slab: Keeps strikes inside ₹75–₹150 sweet spot
   productType: "INTRADAY",
   maxDailyTrades: 10,
   executedToday: 0,
@@ -49,6 +49,29 @@ let autoPilotConfig: AutoPilotConfig = {
   killSwitchTripped: false,
   killSwitchReason: undefined,
 };
+
+// Prevent overlapping Auto-Pilot evaluations from placing duplicate orders
+let isEvaluatingTriggers = false;
+
+const ALLOWED_AUTO_FNO_UNDERLYINGS = new Set(["BANKNIFTY", "NIFTY"]);
+const BLOCKED_AUTO_STRATEGIES = new Set<AutoPilotStrategy>(["EMA_9_21"]);
+
+function isToxicTradingWindow(): { blocked: boolean; reason?: string } {
+  const { timeNum } = getCurrentIST();
+  if (timeNum >= 915 && timeNum < 945) {
+    return {
+      blocked: true,
+      reason: "Opening whipsaw window (09:15–09:45 IST) blocked to avoid early fakeouts",
+    };
+  }
+  if (timeNum >= 1200 && timeNum < 1300) {
+    return {
+      blocked: true,
+      reason: "Midday lunch chop window (12:00–13:00 IST) blocked due to low directional follow-through",
+    };
+  }
+  return { blocked: false };
+}
 
 // Pluggable scanner function to avoid circular dependency with signals.service
 var scanUniverseFn: ((segment?: "EQUITY" | "FNO") => Promise<any>) | null = null;
@@ -194,6 +217,20 @@ export function updateAutoPilotConfig(
  */
 export async function evaluateAutoPilotTriggers(signals: TradeSignal[]): Promise<void> {
   if (!autoPilotConfig.enabled) return;
+  if (isEvaluatingTriggers) {
+    console.log("[AI Auto-Pilot] Trigger evaluation already in progress; skipping overlapping cycle.");
+    return;
+  }
+  isEvaluatingTriggers = true;
+  try {
+    await runAutoPilotTriggerEvaluation(signals);
+  } finally {
+    isEvaluatingTriggers = false;
+  }
+}
+
+async function runAutoPilotTriggerEvaluation(signals: TradeSignal[]): Promise<void> {
+  if (!autoPilotConfig.enabled) return;
   if (autoPilotConfig.executedToday >= autoPilotConfig.maxDailyTrades) {
     console.log(`[AI Auto-Pilot] Daily trade limit reached (${autoPilotConfig.executedToday}/${autoPilotConfig.maxDailyTrades}).`);
     return;
@@ -283,14 +320,22 @@ export async function evaluateAutoPilotTriggers(signals: TradeSignal[]): Promise
     return;
   }
 
-  const isAggressive = autoPilotConfig.riskTolerance === "AGGRESSIVE" || autoPilotConfig.mode === "PAPER";
+  const isAggressive = autoPilotConfig.riskTolerance === "AGGRESSIVE";
 
-  // Golden Hours Filter: If running Greek Sniper strategy, pause triggers during lunch theta trap only when strictly enforced and not in aggressive risk mode
-  if (autoPilotConfig.strategy === "GREEK_SNIPER" && autoPilotConfig.enforceGoldenHours && !isAggressive) {
-    const golden = checkGoldenHours();
-    if (golden.isLunchChop) {
-      console.log(`[AI Auto-Pilot] Golden Hours Filter: Paused during lunch theta trap (${golden.message})`);
+  // Toxic Time-of-Day & Golden Hours Filter (enabled by default in both PAPER and LIVE modes)
+  if (autoPilotConfig.enforceGoldenHours !== false) {
+    const toxicWindow = isToxicTradingWindow();
+    if (toxicWindow.blocked) {
+      console.log(`[AI Auto-Pilot] Time Window Filter: ${toxicWindow.reason}`);
       return;
+    }
+
+    if (autoPilotConfig.strategy === "GREEK_SNIPER" && !isAggressive) {
+      const golden = checkGoldenHours();
+      if (golden.isLunchChop) {
+        console.log(`[AI Auto-Pilot] Golden Hours Filter: Paused during lunch theta trap (${golden.message})`);
+        return;
+      }
     }
   }
 
@@ -360,57 +405,43 @@ export async function evaluateAutoPilotTriggers(signals: TradeSignal[]): Promise
         ? (getLiveStrategySuggestion().recommendedStrategy as AutoPilotStrategy)
         : autoPilotConfig.strategy;
 
-    // Performance Audit Guard 1: Restrict ORB_15M, VWAP_TRAP, and GAMMA_BLAST to BANKNIFTY
-    // (Historical data proves BANKNIFTY is +₹2,508.80 / 58.8% win rate, while NIFTY chops at 18.2% win rate)
-    if (
-      (effectiveStrategy === "VWAP_TRAP" || effectiveStrategy === "GAMMA_BLAST" || effectiveStrategy === "ORB_15M") &&
-      sigUnderlying === "NIFTY"
-    ) {
+    // Performance Audit Guard 1: Block negative-expectancy strategies & non-BANKNIFTY F&O option buying
+    if (BLOCKED_AUTO_STRATEGIES.has(effectiveStrategy)) {
       console.log(
-        `[AI Auto-Pilot Audit Guard] Skipping ${sig.symbol}: Strategy ${effectiveStrategy} is restricted to BANKNIFTY (NIFTY option buying exhibits negative expectancy).`
+        `[AI Auto-Pilot Audit Guard] Skipping ${sig.symbol}: Strategy ${effectiveStrategy} is disabled in Auto-Pilot due to negative historical expectancy.`
       );
       continue;
     }
 
-    // Performance Audit Guard 2: Minimum ₹25 Floor on ORB_15M
-    // Eliminates penny option noise where ₹9-₹15 options trigger false 18% stop losses on minor tick spread
-    if (effectiveStrategy === "ORB_15M" && sig.currentPrice < 25) {
+    if (isFno && (sig.contractType === "CE" || sig.contractType === "PE") && !ALLOWED_AUTO_FNO_UNDERLYINGS.has(sigUnderlying)) {
       console.log(
-        `[AI Auto-Pilot Audit Guard] Skipping ${sig.symbol}: Premium ₹${sig.currentPrice} is below the ₹25 minimum floor for ORB_15M.`
+        `[AI Auto-Pilot Audit Guard] Skipping ${sig.symbol}: Underlying ${sigUnderlying} excluded (Auto-Pilot restricted to ${Array.from(ALLOWED_AUTO_FNO_UNDERLYINGS).join(", ")}).`
       );
       continue;
     }
 
-    // Performance Audit Guard 3: Maximum ₹160 Ceiling on EMA_9_21
-    // Prevents buying deep-ITM options (> ₹160) which caused 57% of total portfolio losses
-    if (effectiveStrategy === "EMA_9_21" && sig.currentPrice > 160) {
-      console.log(
-        `[AI Auto-Pilot Audit Guard] Skipping ${sig.symbol}: Premium ₹${sig.currentPrice} exceeds the ₹160 ceiling for EMA_9_21.`
-      );
-      continue;
+    // Performance Audit Guard 2: Unified Option Premium Sweet Spot (₹75–₹150 default, ₹65–₹180 aggressive)
+    // Eliminates <₹25 lottery decays, ₹25–₹75 chop losses, and >₹300 high-slippage/tax strikes
+    if (isFno && (sig.contractType === "CE" || sig.contractType === "PE")) {
+      const minPremium = isAggressive ? 65 : 75;
+      const maxPremium = isAggressive ? 180 : 150;
+      if (sig.currentPrice < minPremium || sig.currentPrice > maxPremium) {
+        console.log(
+          `[AI Auto-Pilot Sweet Spot] Skipping ${sig.symbol}: Premium ₹${sig.currentPrice} outside ₹${minPremium}–₹${maxPremium} sweet spot.`
+        );
+        continue;
+      }
     }
 
     // 1. GREEK_SNIPER Strategy Pipeline
     if (effectiveStrategy === "GREEK_SNIPER") {
       if (!isFno) continue;
-      // Strike & Premium Sweet Spot Guard: Allow wide range so good setups aren't blocked
-      if (sig.contractType === "CE" || sig.contractType === "PE") {
-        const ceiling = isAggressive ? 600 : 350;
-        const floor = isAggressive ? 1.5 : 10;
-        if (sig.currentPrice > ceiling) {
-          console.log(`[AI Auto-Pilot Guard] Skipping ${sig.symbol}: Premium ₹${sig.currentPrice} > ₹${ceiling} ceiling.`);
-          continue;
-        }
-        if (sig.currentPrice < floor) {
-          console.log(`[AI Auto-Pilot Guard] Skipping ${sig.symbol}: Premium ₹${sig.currentPrice} < ₹${floor} floor.`);
-          continue;
-        }
-      }
       if (sig.greeks) {
-        const minDelta = isAggressive ? 0.15 : 0.25;
-        const maxDelta = isAggressive ? 0.88 : 0.70;
-        const maxThetaRatio = isAggressive ? 3.0 : 1.5;
-        if (sig.greeks.delta < minDelta || sig.greeks.delta > maxDelta) continue;
+        const absDelta = Math.abs(sig.greeks.delta);
+        const minDelta = isAggressive ? 0.25 : 0.30;
+        const maxDelta = isAggressive ? 0.75 : 0.65;
+        const maxThetaRatio = isAggressive ? 2.0 : 1.5;
+        if (absDelta < minDelta || absDelta > maxDelta) continue;
         if (sig.greeks.thetaPremiumRatio > maxThetaRatio) continue;
       }
     }
@@ -503,9 +534,9 @@ export async function evaluateAutoPilotTriggers(signals: TradeSignal[]): Promise
       }
     }
 
-    // Safety Gate: Refuse LIVE broker execution on synthetic/fallback data under all circumstances
-    if ((sig.isSynthetic || sig.dataSource === "SYNTHETIC_FALLBACK") && autoPilotConfig.mode === "LIVE") {
-      console.warn(`[AI Auto-Pilot Safety] Refusing LIVE broker execution on synthetic/simulated data for ${sig.symbol}`);
+    // Safety Gate: Refuse Auto-Pilot execution on synthetic/fallback data in both PAPER and LIVE modes
+    if (sig.isSynthetic || sig.dataSource === "SYNTHETIC_FALLBACK") {
+      console.warn(`[AI Auto-Pilot Safety] Skipping ${sig.symbol}: Refusing Auto-Pilot execution on synthetic/fallback candle data.`);
       continue;
     }
 
@@ -546,15 +577,26 @@ export async function evaluateAutoPilotTriggers(signals: TradeSignal[]): Promise
       estimatedCost,
     });
 
-    const minAcceptableScore = isAggressive ? 48 : 65;
+    const minAcceptableScore = isAggressive ? 55 : 65;
+    const isCounterTrendPut =
+      isFno && sig.contractType === "PE" && sig.action === "BUY" && geminiDecision.marketSentiment === "BULLISH";
+    const isCounterTrendCall =
+      isFno && sig.contractType === "CE" && sig.action === "BUY" && geminiDecision.marketSentiment === "BEARISH";
     const isApprovedDecision =
-      geminiDecision.approved ||
-      geminiDecision.decision === "EXECUTE" ||
-      (isAggressive && ((geminiDecision.confidenceScore || 0) >= minAcceptableScore || (sig.confidence || 0) >= 65));
+      !isCounterTrendPut &&
+      !isCounterTrendCall &&
+      (geminiDecision.approved ||
+        geminiDecision.decision === "EXECUTE" ||
+        (isAggressive && ((geminiDecision.confidenceScore || 0) >= minAcceptableScore || (sig.confidence || 0) >= 68)));
 
     if (!isApprovedDecision) {
+      const rejectReason = isCounterTrendPut
+        ? "Counter-trend PE entry blocked during BULLISH market sentiment"
+        : isCounterTrendCall
+        ? "Counter-trend CE entry blocked during BEARISH market sentiment"
+        : geminiDecision.trapWarning || geminiDecision.fullThesis;
       console.log(
-        `[Gemini Autonomous Decision] 🛑 REJECTED ${sig.action} ${sig.symbol} (Score: ${geminiDecision.confidenceScore}/100) | Sentiment: ${geminiDecision.marketSentiment} | Reason: ${geminiDecision.trapWarning || geminiDecision.fullThesis} | News: ${geminiDecision.newsCatalyst}`
+        `[Gemini Autonomous Decision] 🛑 REJECTED ${sig.action} ${sig.symbol} (Score: ${geminiDecision.confidenceScore}/100) | Sentiment: ${geminiDecision.marketSentiment} | Reason: ${rejectReason} | News: ${geminiDecision.newsCatalyst}`
       );
       broadcastSocketEvent("ai_gemini_decision", {
         symbol: sig.symbol,
@@ -631,41 +673,37 @@ export async function evaluateAutoPilotTriggers(signals: TradeSignal[]): Promise
       // Register active AI position for auto-exit monitoring
       const posId = `pos_${result.orderid || Date.now()}`;
       
-      // Dynamic Target & Stop Loss tailored by Strategy (Optimal 25-12-25 Rule)
-      let targetPct = autoPilotConfig.profitTargetPct || 25;
-      let slPct = autoPilotConfig.stopLossPct || 12;
-      let timeoutMins = autoPilotConfig.thetaTimeoutMinutes || 25;
-
-      if (effectiveStrategy === "GAMMA_BLAST") {
-        targetPct = Math.max(targetPct, 75);
-        slPct = Math.min(slPct, 30);
-        timeoutMins = 25;
-      } else if (effectiveStrategy === "VWAP_TRAP") {
-        targetPct = Math.max(targetPct, 40);
-        slPct = 18;
-        timeoutMins = 25;
-      } else if (effectiveStrategy === "ORB_15M") {
-        targetPct = Math.max(targetPct, 35);
-        slPct = 18;
-        timeoutMins = 25;
-      } else if (effectiveStrategy === "PCR_REVERSAL") {
-        targetPct = Math.max(targetPct, 35);
-        slPct = 15;
-        timeoutMins = 25;
-      } else if (effectiveStrategy === "EMA_9_21") {
-        targetPct = Math.max(targetPct, 25);
-        slPct = 12;
-        timeoutMins = 20;
-      }
+      // Realistic Target & Stop-Loss so profits actually book as TARGET instead of reversing
+      const targetPct = Math.min(autoPilotConfig.profitTargetPct || 22, 28);
+      const slPct = Math.min(autoPilotConfig.stopLossPct || 12, 15);
+      const timeoutMins = autoPilotConfig.thetaTimeoutMinutes || 25;
 
       let targetPrice = 0;
       let stopLossPrice = 0;
+      const pctTargetBuy = Number((sig.currentPrice * (1 + targetPct / 100)).toFixed(2));
+      const pctSlBuy = Number((sig.currentPrice * (1 - slPct / 100)).toFixed(2));
+      const pctTargetSell = Number((sig.currentPrice * (1 - targetPct / 100)).toFixed(2));
+      const pctSlSell = Number((sig.currentPrice * (1 + slPct / 100)).toFixed(2));
+
       if (sig.action === "BUY") {
-        targetPrice = sig.target1 > 0 ? sig.target1 : Number((sig.currentPrice * (1 + targetPct / 100)).toFixed(2));
-        stopLossPrice = sig.stopLoss > 0 ? sig.stopLoss : Number((sig.currentPrice * (1 - slPct / 100)).toFixed(2));
+        // Use signal target1 only if it lies within realistic [+12%, +targetPct%] window
+        targetPrice =
+          sig.target1 > sig.currentPrice * 1.12 && sig.target1 <= pctTargetBuy
+            ? Number(sig.target1.toFixed(2))
+            : pctTargetBuy;
+        stopLossPrice =
+          sig.stopLoss > 0 && sig.stopLoss < sig.currentPrice && sig.stopLoss >= pctSlBuy
+            ? Number(sig.stopLoss.toFixed(2))
+            : pctSlBuy;
       } else {
-        targetPrice = sig.target1 > 0 && sig.target1 < sig.currentPrice ? sig.target1 : Number((sig.currentPrice * (1 - targetPct / 100)).toFixed(2));
-        stopLossPrice = sig.stopLoss > 0 && sig.stopLoss > sig.currentPrice ? sig.stopLoss : Number((sig.currentPrice * (1 + slPct / 100)).toFixed(2));
+        targetPrice =
+          sig.target1 > 0 && sig.target1 < sig.currentPrice * 0.88 && sig.target1 >= pctTargetSell
+            ? Number(sig.target1.toFixed(2))
+            : pctTargetSell;
+        stopLossPrice =
+          sig.stopLoss > sig.currentPrice && sig.stopLoss <= pctSlSell
+            ? Number(sig.stopLoss.toFixed(2))
+            : pctSlSell;
       }
 
       const dynamicRiskCap = Math.max(lots * 1200, (finalQty * sig.currentPrice * (slPct / 100)) * 1.25);
@@ -887,40 +925,40 @@ export function getLiveStrategySuggestion(): LiveStrategySuggestion {
   const { day, timeNum, istString } = getCurrentIST();
   const expiryIndexToday = getTodayExpiryIndex(day);
 
-  // 1. Early Morning NIFTY 9/21 EMA Crossover: 09:15 to 09:30
-  if (timeNum >= 915 && timeNum < 930) {
+  // 1. Early Morning Opening Stability: 09:15 to 09:45 (avoid early whipsaw traps)
+  if (timeNum >= 915 && timeNum < 945) {
     return {
-      recommendedStrategy: "EMA_9_21",
-      strategyName: "NIFTY 9/21 EMA Crossover",
-      badge: "📈 Early EMA Crossover",
-      icon: "TrendingUp",
-      timeWindowLabel: "09:15 AM – 09:30 AM IST",
-      activeNow: true,
+      recommendedStrategy: "GREEK_SNIPER",
+      strategyName: "Greek Momentum Sniper",
+      badge: "⏳ Opening Stabilization (09:45+)",
+      icon: "Clock",
+      timeWindowLabel: "09:45 AM – 11:00 AM IST",
+      activeNow: false,
       expiryIndexToday,
-      reason: "NIFTY 5-minute EMA 9/21 crossover scan. Enter BUY when EMA9 crosses above EMA21 with price above both; enter SELL on bearish cross with price below both.",
-      suggestedBudget: 0,
-      sizingLabel: "Dynamic (1 Lot @ Market Price)",
-      targetProfitPct: 25,
+      reason: "Opening 09:15–09:45 whipsaw window filtered. Auto-Pilot arms BANKNIFTY ₹75–₹150 sweet-spot setups once opening range stabilizes.",
+      suggestedBudget: 15000,
+      sizingLabel: "₹15,000 Slab (BANKNIFTY ₹75–₹150)",
+      targetProfitPct: 22,
       stopLossPct: 12,
       dateTime: istString,
     };
   }
 
-  // 2. Morning ORB: 09:30 to 11:00
-  if (timeNum >= 930 && timeNum < 1100) {
+  // 2. Morning ORB: 09:45 to 11:00
+  if (timeNum >= 945 && timeNum < 1100) {
     return {
       recommendedStrategy: "ORB_15M",
       strategyName: "15-Minute ORB",
       badge: "🌅 Morning Breakout Window",
       icon: "Sun",
-      timeWindowLabel: "09:30 AM – 11:00 AM IST",
+      timeWindowLabel: "09:45 AM – 11:00 AM IST",
       activeNow: true,
       expiryIndexToday,
-      reason: "High institutional morning rush. Ride 15m High/Low breakouts with volume confirmation before 11 AM.",
-      suggestedBudget: 0,
-      sizingLabel: "Dynamic (1 Lot @ Market Price)",
-      targetProfitPct: 35,
-      stopLossPct: 18,
+      reason: "Post-opening institutional trend on BANKNIFTY (₹75–₹150 sweet spot) with +22% target and -12% stop-loss.",
+      suggestedBudget: 15000,
+      sizingLabel: "₹15,000 Slab (BANKNIFTY ₹75–₹150)",
+      targetProfitPct: 22,
+      stopLossPct: 12,
       dateTime: istString,
     };
   }

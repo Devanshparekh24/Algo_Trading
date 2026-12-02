@@ -454,7 +454,7 @@ export async function logTradeEntryToDb(
  */
 export async function logTradeExitToDb(
   position: ActiveAiPosition,
-  reason: "TARGET" | "STOP_LOSS" | "THETA_TIMEOUT" | "MANUAL"
+  reason: "TARGET" | "TRAILING_PROFIT" | "STOP_LOSS" | "THETA_TIMEOUT" | "MANUAL"
 ): Promise<void> {
   try {
     // 1. Update Institutional TradeOrderMaster
@@ -489,7 +489,14 @@ export async function logTradeExitToDb(
       data: {
         masterId: updatedMaster.id,
         orderId: `EXIT_${position.orderId}_${Date.now()}`,
-        legType: reason === "STOP_LOSS" ? "STOP_LOSS" : reason === "TARGET" ? "TARGET" : "EXIT",
+        legType:
+          reason === "STOP_LOSS"
+            ? "STOP_LOSS"
+            : reason === "TARGET"
+            ? "TARGET"
+            : reason === "TRAILING_PROFIT"
+            ? "TRAILING"
+            : "EXIT",
         symbol: position.symbol,
         token: position.token,
         exchange: position.exchange,
@@ -1056,25 +1063,25 @@ export async function checkActivePositionsForExit(config?: {
 
     // Check Exit Rules:
     let shouldExit = false;
-    let reason: "TARGET" | "STOP_LOSS" | "THETA_TIMEOUT" | "MANUAL" = "TARGET";
+    let reason: "TARGET" | "TRAILING_PROFIT" | "STOP_LOSS" | "THETA_TIMEOUT" | "MANUAL" = "TARGET";
     let exitMessage = "";
 
-    const targetPct = config?.profitTargetPct || 35;
-    const slPct = config?.stopLossPct || 18;
+    const targetPct = config?.profitTargetPct || 22;
+    const slPct = config?.stopLossPct || 12;
     const positionInvestedValue = (pos.quantity || ((pos.lots || 1) * 65)) * pos.entryPrice;
-    // Dynamic Rupee Loss Cap: allows 18% SL breathing room plus buffer (minimum ₹1,200/lot instead of choking ₹180)
+    // Dynamic Rupee Loss Cap: allows SL% breathing room plus buffer (minimum ₹1,200/lot)
     const dynamicLossCap = Math.max((pos.lots || 1) * 1200, (positionInvestedValue * (slPct / 100)) * 1.25);
     const hardLossCapRupees = pos.maxRiskRupees || dynamicLossCap;
 
     // Rule 1: Trailing Stop-Loss to Breakeven & Dynamic Profit Locking
-    // A. Breakeven Lock at +10% net gain
-    if (pos.pnlPercent >= 10 && !pos.isBreakevenLocked) {
+    // A. Breakeven Lock at +8% net gain (locks +2% above entry)
+    if (pos.pnlPercent >= 8 && !pos.isBreakevenLocked) {
       pos.isBreakevenLocked = true;
       if (pos.action === "BUY") {
-        const bePrice = Number((pos.entryPrice * 1.015).toFixed(2));
+        const bePrice = Number((pos.entryPrice * 1.02).toFixed(2));
         if (pos.stopLossPrice < bePrice) pos.stopLossPrice = bePrice;
       } else {
-        const bePrice = Number((pos.entryPrice * 0.985).toFixed(2));
+        const bePrice = Number((pos.entryPrice * 0.98).toFixed(2));
         if (pos.stopLossPrice > bePrice) pos.stopLossPrice = bePrice;
       }
       console.log(
@@ -1082,8 +1089,8 @@ export async function checkActivePositionsForExit(config?: {
       );
     }
 
-    // B. +10% Profit Lock at +20% net gain
-    if (pos.pnlPercent >= 20 && (pos.trailingStep || 0) < 1) {
+    // B. +10% Profit Lock at +15% net gain
+    if (pos.pnlPercent >= 15 && (pos.trailingStep || 0) < 1) {
       pos.trailingStep = 1;
       if (pos.action === "BUY") {
         const trail1Price = Number((pos.entryPrice * 1.10).toFixed(2));
@@ -1097,18 +1104,18 @@ export async function checkActivePositionsForExit(config?: {
       );
     }
 
-    // C. +20% Profit Lock at +30% net gain
-    if (pos.pnlPercent >= 30 && (pos.trailingStep || 0) < 2) {
+    // C. +16% Profit Lock at +22% net gain
+    if (pos.pnlPercent >= 22 && (pos.trailingStep || 0) < 2) {
       pos.trailingStep = 2;
       if (pos.action === "BUY") {
-        const trail2Price = Number((pos.entryPrice * 1.20).toFixed(2));
+        const trail2Price = Number((pos.entryPrice * 1.16).toFixed(2));
         if (pos.stopLossPrice < trail2Price) pos.stopLossPrice = trail2Price;
       } else {
-        const trail2Price = Number((pos.entryPrice * 0.80).toFixed(2));
+        const trail2Price = Number((pos.entryPrice * 0.84).toFixed(2));
         if (pos.stopLossPrice > trail2Price) pos.stopLossPrice = trail2Price;
       }
       console.log(
-        `[AI Profit Lock] Trailed stop-loss to lock +20% for ${pos.symbol} @ ₹${pos.stopLossPrice} (Net gain: +${pos.pnlPercent}%)`
+        `[AI Profit Lock] Trailed stop-loss to lock +16% for ${pos.symbol} @ ₹${pos.stopLossPrice} (Net gain: +${pos.pnlPercent}%)`
       );
     }
 
@@ -1121,52 +1128,27 @@ export async function checkActivePositionsForExit(config?: {
           : ((pos.entryPrice - currentPeak) / pos.entryPrice) * 100
         : 0;
 
-    // Dynamic Market-Based Target Updating:
-    // 1. Live Market Structure Target Adaptation:
-    // If the trade was targeting Pivot Resistance R1, and market price successfully breaks out above R1,
-    // dynamically elevate target to R2 / Breakout Extension to let the breakout run!
-    if (pos.action === "BUY" && pos.indicators?.resistanceLevel) {
-      const r1 = pos.indicators.resistanceLevel;
-      if (liveLtp >= r1 && pos.targetPrice <= r1) {
-        const r2Target = Number((r1 + Math.max(15, pos.entryPrice * 0.30)).toFixed(2));
-        if (r2Target > pos.targetPrice) {
-          pos.targetPrice = r2Target;
-          console.log(`[AI Dynamic Market Target] ${pos.symbol} broke Pivot Resistance ₹${r1}! Dynamically expanding target to R2 extension ₹${pos.targetPrice}`);
-        }
-      }
-    }
-
-    // 2. As market momentum pushes the option into runner territory, dynamically ratchet target upwards
-    if (pos.action === "BUY" && peakGainPct >= 20) {
-      const runnerTarget50 = Number((pos.entryPrice * 1.50).toFixed(2));
-      const runnerTarget75 = Number((pos.entryPrice * 1.75).toFixed(2));
-      const runnerTarget100 = Number((pos.entryPrice * 2.00).toFixed(2));
-
-      if (peakGainPct >= 50 && pos.targetPrice < runnerTarget100) {
-        pos.targetPrice = runnerTarget100;
-        console.log(`[AI Dynamic Target] Ratcheted target for ${pos.symbol} to +100% (₹${pos.targetPrice}) based on super-runner peak ₹${currentPeak} (+${peakGainPct.toFixed(1)}%)`);
-      } else if (peakGainPct >= 35 && pos.targetPrice < runnerTarget75) {
-        pos.targetPrice = runnerTarget75;
-        console.log(`[AI Dynamic Target] Ratcheted target for ${pos.symbol} to +75% (₹${pos.targetPrice}) based on runner peak ₹${currentPeak} (+${peakGainPct.toFixed(1)}%)`);
-      } else if (peakGainPct >= 20 && pos.targetPrice < runnerTarget50) {
-        pos.targetPrice = runnerTarget50;
-        console.log(`[AI Dynamic Target] Ratcheted target for ${pos.symbol} to +50% (₹${pos.targetPrice}) based on momentum peak ₹${currentPeak} (+${peakGainPct.toFixed(1)}%)`);
+    // Keep option BUY target achievable (+22% to +30% cap) so profits actually book instead of drifting to +100%
+    if (pos.action === "BUY" && pos.entryPrice > 0) {
+      const maxRealisticTarget = Number((pos.entryPrice * (1 + Math.max(targetPct, 25) / 100)).toFixed(2));
+      if (pos.targetPrice > maxRealisticTarget * 1.25) {
+        pos.targetPrice = maxRealisticTarget;
       }
     }
 
     // Dynamic Chandelier Peak Reversal Protection:
-    // If trade reached >= +18% peak gain, but subsequently drops >= 10% from its peak price while net profit is still >= +8%,
-    // trigger immediate exit to lock in banked gains instead of letting profits bleed back to breakeven or stop-loss.
-    if (!shouldExit && pos.action === "BUY" && peakGainPct >= 18 && (pos.pnlPercent || 0) >= 8 && currentPeak > 0) {
+    // If trade reached >= +14% peak gain, but drops >= 7% from its peak while net profit is still >= +6%,
+    // book profit immediately instead of letting winners bleed back.
+    if (!shouldExit && pos.action === "BUY" && peakGainPct >= 14 && (pos.pnlPercent || 0) >= 6 && currentPeak > 0) {
       const dropFromPeakPct = ((currentPeak - liveLtp) / currentPeak) * 100;
-      if (dropFromPeakPct >= 10) {
+      if (dropFromPeakPct >= 7) {
         shouldExit = true;
-        reason = "TARGET";
+        reason = "TRAILING_PROFIT";
         exitMessage = `Dynamic Chandelier Peak Exit: Reached peak ₹${currentPeak} (+${peakGainPct.toFixed(1)}%), pulled back -${dropFromPeakPct.toFixed(1)}% to ₹${liveLtp}. Secured +${pos.pnlPercent}% net profit.`;
       }
     }
 
-    // Rule 2: Hard Rupee Loss Cap (Strictly max ₹150–₹180 risk per lot)
+    // Rule 2: Hard Rupee Loss Cap
     const currentNetLoss = pos.netPnl != null ? pos.netPnl : pos.pnl;
     if (currentNetLoss <= -hardLossCapRupees) {
       shouldExit = true;
@@ -1174,19 +1156,20 @@ export async function checkActivePositionsForExit(config?: {
       exitMessage = `Hard Rupee Loss Cap Triggered (Net Loss ₹${Math.abs(currentNetLoss).toFixed(2)} reached ₹${hardLossCapRupees} cap for ${pos.lots || 1} lot(s))`;
     }
 
-    // Rule 1 Verification: Price-Based Stop-Loss & Breakeven/Trailing SL Trigger
+    // Rule 1 Verification: Price-Based Stop-Loss & Breakeven/Trailing Profit Lock Trigger
     if (!shouldExit && pos.stopLossPrice > 0) {
+      const isTrailingWin = pos.isBreakevenLocked && (pos.netPnl ?? pos.pnl ?? 0) > 0;
       if (pos.action === "BUY" && liveLtp <= pos.stopLossPrice) {
         shouldExit = true;
-        reason = "STOP_LOSS";
-        exitMessage = pos.isBreakevenLocked
-          ? `Breakeven/Trailing SL Hit @ ₹${liveLtp} (SL: ₹${pos.stopLossPrice}, Net PnL: ${pos.pnlPercent}%)`
+        reason = isTrailingWin ? "TRAILING_PROFIT" : "STOP_LOSS";
+        exitMessage = isTrailingWin
+          ? `Trailing Profit Lock Hit @ ₹${liveLtp} (SL: ₹${pos.stopLossPrice}, Net PnL: +${pos.pnlPercent}%)`
           : `Stop-Loss Price Hit @ ₹${liveLtp} (SL: ₹${pos.stopLossPrice}, Net PnL: ${pos.pnlPercent}%)`;
       } else if (pos.action === "SELL" && liveLtp >= pos.stopLossPrice) {
         shouldExit = true;
-        reason = "STOP_LOSS";
-        exitMessage = pos.isBreakevenLocked
-          ? `Breakeven/Trailing SL Hit @ ₹${liveLtp} (SL: ₹${pos.stopLossPrice}, Net PnL: ${pos.pnlPercent}%)`
+        reason = isTrailingWin ? "TRAILING_PROFIT" : "STOP_LOSS";
+        exitMessage = isTrailingWin
+          ? `Trailing Profit Lock Hit @ ₹${liveLtp} (SL: ₹${pos.stopLossPrice}, Net PnL: +${pos.pnlPercent}%)`
           : `Stop-Loss Price Hit @ ₹${liveLtp} (SL: ₹${pos.stopLossPrice}, Net PnL: ${pos.pnlPercent}%)`;
       }
     }

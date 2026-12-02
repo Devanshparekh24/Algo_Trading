@@ -36,6 +36,52 @@ let activeEquitySignals: TradeSignal[] = [];
 let activeFnoSignals: TradeSignal[] = [];
 let lastEquityScanTime: string | null = null;
 let lastFnoScanTime: string | null = null;
+const inFlightScans: Partial<Record<MarketSegment, Promise<TradeSignal[]>>> = {};
+
+// 90-second candle cache so repeated market scans use real exchange candles without rate-limit exhaustion
+const CANDLE_CACHE_TTL_MS = 90_000;
+const candleCache = new Map<string, { fetchedAt: number; candles: any[] }>();
+const inFlightCandles = new Map<string, Promise<any[]>>();
+
+async function getCachedOrFetchCandles(exchange: string, token: string): Promise<any[]> {
+  if (!token || token === "0") return [];
+  const cacheKey = `${exchange}_${token}`;
+  const cached = candleCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < CANDLE_CACHE_TTL_MS) {
+    return cached.candles;
+  }
+
+  const existing = inFlightCandles.get(cacheKey);
+  if (existing) return existing;
+
+  const fetchPromise = (async () => {
+    try {
+      const today = new Date();
+      const toDate = `${today.toISOString().split("T")[0]} 15:30`;
+      const past = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+      const fromDate = `${past.toISOString().split("T")[0]} 09:15`;
+
+      const rawCandles = await getCandleData({
+        exchange,
+        symboltoken: token,
+        interval: "FIFTEEN_MINUTE",
+        fromdate: fromDate,
+        todate: toDate,
+      });
+
+      const list = Array.isArray(rawCandles) ? rawCandles : [];
+      if (list.length > 0) {
+        candleCache.set(cacheKey, { fetchedAt: Date.now(), candles: list });
+      }
+      return list;
+    } finally {
+      inFlightCandles.delete(cacheKey);
+    }
+  })();
+
+  inFlightCandles.set(cacheKey, fetchPromise);
+  return fetchPromise;
+}
 
 // Dedicated cache for Option Chain signals so 1-click execution always resolves
 export const optionChainSignalsCache = new Map<string, TradeSignal>();
@@ -231,18 +277,7 @@ export async function analyzeInstrument(
 
   if (fetchCandles) {
     try {
-      const today = new Date();
-      const toDate = `${today.toISOString().split("T")[0]} 15:30`;
-      const past = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000);
-      const fromDate = `${past.toISOString().split("T")[0]} 09:15`;
-
-      const rawCandles = await getCandleData({
-        exchange: resolvedExchange,
-        symboltoken: resolvedToken,
-        interval: "FIFTEEN_MINUTE",
-        fromdate: fromDate,
-        todate: toDate,
-      });
+      const rawCandles = await getCachedOrFetchCandles(resolvedExchange, resolvedToken);
 
       if (rawCandles && rawCandles.length >= 10) {
         for (const c of rawCandles) {
@@ -630,9 +665,23 @@ export async function analyzeInstrument(
 }
 
 /**
- * Scan entire market universe dynamically (Equities or Futures & Options)
+ * Scan F&O market universe dynamically (FNO only)
  */
-export async function scanMarketUniverse(segment: MarketSegment = "EQUITY"): Promise<TradeSignal[]> {
+export async function scanMarketUniverse(_segment: MarketSegment = "FNO"): Promise<TradeSignal[]> {
+  const segment: MarketSegment = "FNO";
+  const existingScan = inFlightScans[segment];
+  if (existingScan) {
+    return existingScan;
+  }
+
+  const scanPromise = runMarketUniverseScan(segment).finally(() => {
+    delete inFlightScans[segment];
+  });
+  inFlightScans[segment] = scanPromise;
+  return scanPromise;
+}
+
+async function runMarketUniverseScan(segment: MarketSegment): Promise<TradeSignal[]> {
   const autoConfig = getAutoPilotConfig();
   console.log(
     `[AI Scanner] [${autoConfig.mode}] Initiating dynamic market scan for segment: ${segment}. Auto-Pilot: ${
@@ -684,7 +733,7 @@ export async function scanMarketUniverse(segment: MarketSegment = "EQUITY"): Pro
         quotesMap.get(`${c.exchange}_${c.token}`) ||
         quotesMap.get(c.token) ||
         quotesMap.get(c.symbol.toUpperCase());
-      const sig = await analyzeInstrument(c.symbol, c.token, c.exchange, prefetched, false, false);
+      const sig = await analyzeInstrument(c.symbol, c.token, c.exchange, prefetched, true, false);
       sig.segment = segment;
       if (c.contractType) sig.contractType = c.contractType;
       if (c.strike) sig.strike = c.strike;
@@ -780,6 +829,7 @@ export async function scanMarketUniverse(segment: MarketSegment = "EQUITY"): Pro
     }
 
     broadcastSocketEvent("ai_fno_signals_update", {
+      segment: "FNO",
       signals: activeFnoSignals,
       scannedAt: lastFnoScanTime,
       count: activeFnoSignals.length,
@@ -803,6 +853,7 @@ export async function scanMarketUniverse(segment: MarketSegment = "EQUITY"): Pro
     }
 
     broadcastSocketEvent("ai_signals_update", {
+      segment: "EQUITY",
       signals: activeEquitySignals,
       scannedAt: lastEquityScanTime,
       count: activeEquitySignals.length,
@@ -876,7 +927,7 @@ export async function findAndAnalyzeOptionStrike(params: {
 
   const parsedLot = parseInt(chosen.lotsize, 10);
   const lot = !isNaN(parsedLot) && parsedLot > 0 ? parsedLot : await getInstrumentLotSize(chosen.symbol, 1);
-  const signal = await analyzeInstrument(chosen.symbol, chosen.token, "NFO", undefined, false);
+  const signal = await analyzeInstrument(chosen.symbol, chosen.token, "NFO", undefined, true);
 
   signal.strike = strike;
   signal.lotSize = lot;
@@ -917,8 +968,9 @@ export async function scanOptionChainSignals(params: {
       const gamma = contract.greeks?.gamma ?? 0;
       const thetaRatio = contract.greeks?.thetaPremiumRatio ?? 0;
 
+      const absDelta = Math.abs(delta);
       let action: SignalAction = "HOLD";
-      if (pct > 0.5 && delta >= 0.25 && delta <= 0.65) {
+      if (pct > 0.5 && absDelta >= 0.25 && absDelta <= 0.65) {
         action = "BUY";
       } else {
         // Strict Retail Options Rule: Never write naked Call or Put options. Downward momentum is captured by BUYING PE.
@@ -1014,20 +1066,15 @@ export async function scanOptionChainSignals(params: {
 /**
  * Get active cached signals for quick UI rendering
  */
-export function getActiveSignals(segment: MarketSegment = "EQUITY"): {
+export function getActiveSignals(_segment: MarketSegment = "FNO"): {
   signals: TradeSignal[];
   lastScanTime: string | null;
   count: number;
 } {
-  const isFno = segment === "FNO";
-  const rawSignals = isFno ? activeFnoSignals : activeEquitySignals;
-  const signals = isFno
-    ? rawSignals.filter((s) => !isContractExpired(s.expiry, s.symbol))
-    : rawSignals;
-  const lastScan = isFno ? lastFnoScanTime : lastEquityScanTime;
+  const signals = activeFnoSignals.filter((s) => !isContractExpired(s.expiry, s.symbol));
   return {
     signals,
-    lastScanTime: lastScan,
+    lastScanTime: lastFnoScanTime,
     count: signals.length,
   };
 }

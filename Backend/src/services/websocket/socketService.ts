@@ -15,7 +15,13 @@ import {
   type Position,
 } from "../smartapi/index.js";
 import { getFullModeData } from "../smartapi/api/FullMode.js";
-import { getUniverseScrips, updateLiveSignalPrice } from "../ai/aiTrading.service.js";
+import {
+  getUniverseScrips,
+  updateLiveSignalPrice,
+  getActiveSignals,
+  scanMarketUniverse,
+  type MarketSegment,
+} from "../ai/aiTrading.service.js";
 import {
   getKnownFnoMoverTokens,
   updateFnoMoverQuoteInCache,
@@ -29,6 +35,10 @@ let isBroadcasting = false;
 
 // Dynamic in-memory set of actively monitored tokens (e.g. from user chart views or strike queries)
 const dynamicWatchedTokens = new Map<string, string>(); // token -> exchange
+// Active AI Signal Flow segment subscribed by each connected socket client
+const socketSignalSegments = new Map<string, MarketSegment>();
+const SIGNAL_STREAM_REFRESH_MS = 15000;
+let lastSignalStreamCheckAt = 0;
 
 export function registerWatchedToken(token: string, exchange = "NSE"): void {
   if (token) {
@@ -153,7 +163,7 @@ export function initSocketServer(server: HttpServer): SocketIOServer {
           }
         }
 
-        const universe = await getUniverseScrips();
+        const universe = await getUniverseScrips("FNO");
         const exchangeTokens: Record<string, string[]> = { NSE: [...MARKET_INDICES_TOKENS] };
         for (const u of universe) {
           if (u.token) {
@@ -222,7 +232,35 @@ export function initSocketServer(server: HttpServer): SocketIOServer {
       }
     });
 
+    // Client requests AI Signal Flow subscription / scan over WebSocket (FNO only)
+    socket.on("request_ai_signals", async (payload?: { segment?: MarketSegment; refresh?: boolean }) => {
+      const segment: MarketSegment = "FNO";
+      const forceRefresh = Boolean(payload?.refresh);
+      socketSignalSegments.set(socket.id, segment);
+
+      try {
+        let data = getActiveSignals(segment);
+        if (forceRefresh || data.signals.length === 0) {
+          await scanMarketUniverse(segment);
+          data = getActiveSignals(segment);
+        }
+
+        const eventName = segment === "FNO" ? "ai_fno_signals_update" : "ai_signals_update";
+        socket.emit(eventName, {
+          segment,
+          signals: data.signals,
+          scannedAt: data.lastScanTime,
+          count: data.signals.length,
+        });
+      } catch (err: any) {
+        const message = err?.message || `Failed to stream ${segment} AI signals`;
+        socket.emit("ai_signals_error", { segment, message });
+        socket.emit("stream_error", { message });
+      }
+    });
+
     socket.on("disconnect", (reason) => {
+      socketSignalSegments.delete(socket.id);
       console.log(`[Socket.IO] Client disconnected: ${socket.id} (Reason: ${reason})`);
     });
   });
@@ -370,7 +408,7 @@ export function startRealtimeBroadcaster(): void {
 
       // Add dynamic AI Universe tokens (Equities & F&O)
       try {
-        const universe = await getUniverseScrips();
+        const universe = await getUniverseScrips("FNO");
         for (const u of universe) {
           if (u.token) {
             const ex = u.exchange || (u.segment === "FNO" ? "NFO" : "NSE");
@@ -506,6 +544,22 @@ export function startRealtimeBroadcaster(): void {
             data: cachedMovers,
             timestamp: new Date().toISOString(),
           });
+        }
+      }
+
+      // 5. Periodically refresh AI Signal Flow over WebSocket for subscribed client segments
+      const now = Date.now();
+      if (socketSignalSegments.size > 0 && now - lastSignalStreamCheckAt >= SIGNAL_STREAM_REFRESH_MS) {
+        lastSignalStreamCheckAt = now;
+        const activeSegments = new Set<MarketSegment>(socketSignalSegments.values());
+        for (const seg of activeSegments) {
+          const snapshot = getActiveSignals(seg);
+          const lastScanMs = snapshot.lastScanTime ? Date.parse(snapshot.lastScanTime) : 0;
+          if (!lastScanMs || Number.isNaN(lastScanMs) || now - lastScanMs >= SIGNAL_STREAM_REFRESH_MS) {
+            scanMarketUniverse(seg).catch((err: any) => {
+              console.warn(`[Socket.IO] Periodic ${seg} signal stream notice:`, err?.message || err);
+            });
+          }
         }
       }
     } catch (err: any) {
